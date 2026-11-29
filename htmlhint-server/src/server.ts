@@ -553,37 +553,20 @@ function createAttrValueDoubleQuotesFix(
   document: TextDocument,
   diagnostic: Diagnostic,
 ): CodeAction | null {
-  const source = getDiagnosticLine(document, diagnostic);
-  if (!source) {
+  const attr = getDiagnosticAttribute(document, diagnostic);
+  if (!attr || attr.separator === undefined) {
     return null;
   }
-  const { text: line, lineIndex, col: diagnosticCol } = source;
 
-  // Find single-quoted attributes and replace with double quotes
-  const singleQuotePattern = /(\w+)='([^']*)'/g;
-  let match;
-  const edits: TextEdit[] = [];
+  // A double quote inside a single-quoted or unquoted value must be escaped
+  const value = attr.value.replace(/"/g, "&quot;");
 
-  while ((match = singleQuotePattern.exec(line)) !== null) {
-    const startCol = match.index;
-    const endCol = startCol + match[0].length;
-    const attrName = match[1];
-    const attrValue = match[2];
-
-    // Check if this match is at or near the diagnostic position
-    if (Math.abs(startCol - diagnosticCol) <= 10) {
-      const startPos = { line: lineIndex, character: startCol };
-      const endPos = { line: lineIndex, character: endCol };
-
-      edits.push({
-        range: { start: startPos, end: endPos },
-        newText: `${attrName}="${attrValue}"`,
-      });
-      break;
-    }
-  }
-
-  return makeFix(document, "Change attribute quotes to double quotes", edits);
+  return makeFix(document, "Change attribute quotes to double quotes", [
+    {
+      range: attr.range,
+      newText: `${attr.leading}${attr.name}${attr.separator}"${value}"`,
+    },
+  ]);
 }
 
 /**
@@ -593,41 +576,28 @@ function createTagnameLowercaseFix(
   document: TextDocument,
   diagnostic: Diagnostic,
 ): CodeAction | null {
-  const source = getDiagnosticLine(document, diagnostic);
-  if (!source) {
+  // The raw text is the whole start or end tag, e.g. <DIV class="a"> or </DIV>
+  const offset = findDiagnosticRawOffset(document, diagnostic);
+  if (offset === -1) {
     return null;
   }
-  const { text: line, lineIndex, col: diagnosticCol } = source;
 
-  // Find uppercase tag names and convert to lowercase
-  const tagPattern = /<\/?([A-Za-z][A-Za-z0-9-]*)\b/g;
-  let match;
-  const edits: TextEdit[] = [];
-
-  while ((match = tagPattern.exec(line)) !== null) {
-    const startCol = match.index + 1 + (match[0].startsWith("</") ? 1 : 0); // Position after < or </
-    const endCol = startCol + match[1].length;
-    const tagName = match[1];
-
-    // Skip tags that are already lowercase
-    if (tagName === tagName.toLowerCase()) {
-      continue;
-    }
-
-    // Check if this match is at or near the diagnostic position
-    if (Math.abs(match.index - diagnosticCol) <= 5) {
-      const startPos = { line: lineIndex, character: startCol };
-      const endPos = { line: lineIndex, character: endCol };
-
-      edits.push({
-        range: { start: startPos, end: endPos },
-        newText: tagName.toLowerCase(),
-      });
-      break;
-    }
+  const raw: string = diagnostic.data.raw;
+  const tagMatch = raw.match(/^(<\/?)([^\s/>]+)/);
+  if (!tagMatch || tagMatch[2] === tagMatch[2].toLowerCase()) {
+    return null;
   }
 
-  return makeFix(document, "Convert tag to lowercase", edits);
+  const start = offset + tagMatch[1].length;
+  return makeFix(document, "Convert tag to lowercase", [
+    {
+      range: {
+        start: document.positionAt(start),
+        end: document.positionAt(start + tagMatch[2].length),
+      },
+      newText: tagMatch[2].toLowerCase(),
+    },
+  ]);
 }
 
 /**
@@ -637,41 +607,22 @@ function createAttrLowercaseFix(
   document: TextDocument,
   diagnostic: Diagnostic,
 ): CodeAction | null {
-  const source = getDiagnosticLine(document, diagnostic);
-  if (!source) {
+  const attr = getDiagnosticAttribute(document, diagnostic);
+  if (!attr || attr.name === attr.name.toLowerCase()) {
     return null;
   }
-  const { text: line, lineIndex, col: diagnosticCol } = source;
 
-  // Find uppercase attribute names and convert to lowercase
-  const attrPattern = /\s([A-Za-z][A-Za-z0-9-_]*)\s*=/g;
-  let match;
-  const edits: TextEdit[] = [];
-
-  while ((match = attrPattern.exec(line)) !== null) {
-    const startCol = match.index + 1; // Position after the space
-    const endCol = startCol + match[1].length;
-    const attrName = match[1];
-
-    // Skip attributes that are already lowercase
-    if (attrName === attrName.toLowerCase()) {
-      continue;
-    }
-
-    // Check if this match is at or near the diagnostic position
-    if (Math.abs(startCol - diagnosticCol) <= 5) {
-      const startPos = { line: lineIndex, character: startCol };
-      const endPos = { line: lineIndex, character: endCol };
-
-      edits.push({
-        range: { start: startPos, end: endPos },
-        newText: attrName.toLowerCase(),
-      });
-      break;
-    }
-  }
-
-  return makeFix(document, "Convert attribute to lowercase", edits);
+  // Only the attribute name changes; boolean attributes without a value are included
+  const start = attr.offset + attr.leading.length;
+  return makeFix(document, "Convert attribute to lowercase", [
+    {
+      range: {
+        start: document.positionAt(start),
+        end: document.positionAt(start + attr.name.length),
+      },
+      newText: attr.name.toLowerCase(),
+    },
+  ]);
 }
 
 /**
@@ -946,70 +897,42 @@ function createAltRequireFix(
   document: TextDocument,
   diagnostic: Diagnostic,
 ): CodeAction | null {
-  const source = getDiagnosticLine(document, diagnostic);
-  if (!source) {
+  // The raw text is the whole tag, which may span several lines
+  const offset = findDiagnosticRawOffset(document, diagnostic);
+  if (offset === -1) {
     return null;
   }
-  const { text: line, lineIndex, col: diagnosticCol } = source;
 
-  // Find img, area[href], or input[type=image] tags missing alt attribute
-  const imgPattern = /<(img|area|input)((?:\s+[^>]*?)?)\s*(\/?)>/gi;
-  let match;
-  const edits: TextEdit[] = [];
-
-  while ((match = imgPattern.exec(line)) !== null) {
-    const startCol = match.index;
-    const endCol = startCol + match[0].length;
-    const tagName = match[1].toLowerCase();
-    const attributes = match[2] || "";
-    const selfClosing = match[3] || "";
-
-    // Check if this match is at or near the diagnostic position
-    if (Math.abs(startCol - diagnosticCol) <= 30) {
-      // Check if alt attribute already exists
-      if (
-        /(^|\s)alt(\s*=|\s|$)/i.test(
-          attributes.replace(/"[^"]*"|'[^']*'/g, '""'),
-        )
-      ) {
-        break;
-      }
-
-      // For area tags, only add alt if href is present
-      if (tagName === "area" && !attributes.toLowerCase().includes("href=")) {
-        break;
-      }
-
-      // For input tags, only add alt if type="image"
-      if (tagName === "input") {
-        const typeMatch = attributes.match(/type\s*=\s*["']([^"']*)["']/i);
-        if (!typeMatch || typeMatch[1].toLowerCase() !== "image") {
-          break;
-        }
-      }
-
-      const startPos = { line: lineIndex, character: startCol };
-      const endPos = { line: lineIndex, character: endCol };
-
-      // Add alt attribute properly
-      let newText: string;
-      if (selfClosing === "/") {
-        // Self-closing tag like <img src="test.jpg" />
-        newText = `<${tagName}${attributes} alt="" />`;
-      } else {
-        // Regular tag like <img src="test.jpg">
-        newText = `<${tagName}${attributes} alt="">`;
-      }
-
-      edits.push({
-        range: { start: startPos, end: endPos },
-        newText: newText,
-      });
-      break;
-    }
+  const raw: string = diagnostic.data.raw;
+  const tagMatch = raw.match(/^<(img|area|input)(?=[\s/>])/i);
+  if (!tagMatch) {
+    return null;
   }
 
-  return makeFix(document, "Add alt attribute", edits);
+  // Blank out quoted values so their contents can't be mistaken for attributes
+  const masked = raw.replace(/"[^"]*"|'[^']*'/g, (value) =>
+    value.replace(/[^"']/g, "_"),
+  );
+
+  // The rule also reports an empty alt on area[href] and input[type=image];
+  // don't add a second alt attribute there
+  if (/\salt(\s*=|[\s/>])/i.test(masked)) {
+    return null;
+  }
+
+  // Insert before the closing > or />, keeping any whitespace before it
+  const closeMatch = masked.match(/\s*\/?>$/);
+  if (!closeMatch) {
+    return null;
+  }
+  const insertPosition = document.positionAt(offset + closeMatch.index!);
+
+  return makeFix(document, "Add alt attribute", [
+    {
+      range: { start: insertPosition, end: insertPosition },
+      newText: ' alt=""',
+    },
+  ]);
 }
 
 /**
@@ -1068,44 +991,17 @@ function createAttrNoUnnecessaryWhitespaceFix(
   document: TextDocument,
   diagnostic: Diagnostic,
 ): CodeAction | null {
-  const source = getDiagnosticLine(document, diagnostic);
-  if (!source) {
+  const attr = getDiagnosticAttribute(document, diagnostic);
+  if (!attr || attr.separator === undefined || attr.separator === "=") {
     return null;
   }
-  const { text: line, lineIndex, col: diagnosticCol } = source;
 
-  // Find attributes with unnecessary whitespace around the = sign
-  const attrPattern = /(\w+)\s*=\s*("([^"]*)"|'([^']*)')/g;
-  let match;
-  const edits: TextEdit[] = [];
-
-  while ((match = attrPattern.exec(line)) !== null) {
-    const startCol = match.index;
-    const endCol = startCol + match[0].length;
-    const attrName = match[1];
-    const attrValue = match[2];
-
-    // Check if this match is at or near the diagnostic position
-    if (Math.abs(startCol - diagnosticCol) <= 10) {
-      // Check if there's unnecessary whitespace
-      if (match[0] !== `${attrName}=${attrValue}`) {
-        const startPos = { line: lineIndex, character: startCol };
-        const endPos = { line: lineIndex, character: endCol };
-
-        edits.push({
-          range: { start: startPos, end: endPos },
-          newText: `${attrName}=${attrValue}`,
-        });
-        break;
-      }
-    }
-  }
-
-  return makeFix(
-    document,
-    "Remove unnecessary whitespace around attribute",
-    edits,
-  );
+  return makeFix(document, "Remove unnecessary whitespace around attribute", [
+    {
+      range: attr.range,
+      newText: `${attr.leading}${attr.name}=${attr.quote}${attr.value}${attr.quote}`,
+    },
+  ]);
 }
 
 /**
@@ -1122,52 +1018,23 @@ function createAttrWhitespaceFix(
   document: TextDocument,
   diagnostic: Diagnostic,
 ): CodeAction | null {
-  trace(
-    `[DEBUG] createAttrWhitespaceFix called with diagnostic: ${JSON.stringify(diagnostic)}`,
-  );
-
-  const source = getDiagnosticLine(document, diagnostic);
-  if (!source) {
-    trace(`[DEBUG] createAttrWhitespaceFix: No line found`);
+  const attr = getDiagnosticAttribute(document, diagnostic);
+  if (!attr || attr.separator === undefined) {
     return null;
   }
-  const { text: line, lineIndex, col: diagnosticCol } = source;
 
-  // Find attributes with leading or trailing whitespace in their values
-  // This pattern matches: attrName=" value " or attrName=' value '
-  const attrPattern = /([a-zA-Z0-9-_]+)\s*=\s*("([^"]*)"|'([^']*)')/g;
-  let match;
-  const edits: TextEdit[] = [];
-
-  while ((match = attrPattern.exec(line)) !== null) {
-    const startCol = match.index;
-    const endCol = startCol + match[0].length;
-    const attrName = match[1];
-    const quoteType = match[2].startsWith('"') ? '"' : "'";
-    const attrValue = match[3] || match[4]; // match[3] for double quotes, match[4] for single quotes
-
-    // Check if this match is at or near the diagnostic position
-    if (Math.abs(startCol - diagnosticCol) <= 10) {
-      // Check if there's leading or trailing whitespace
-      const trimmedValue = attrValue.trim();
-      if (trimmedValue !== attrValue) {
-        const startPos = { line: lineIndex, character: startCol };
-        const endPos = { line: lineIndex, character: endCol };
-
-        edits.push({
-          range: { start: startPos, end: endPos },
-          newText: `${attrName}=${quoteType}${trimmedValue}${quoteType}`,
-        });
-        break; // Only fix the first occurrence near the diagnostic
-      }
-    }
+  // Fix both problems the rule reports: leading/trailing whitespace and repeated spaces
+  const value = attr.value.trim().replace(/ +(?= )/g, "");
+  if (value === attr.value) {
+    return null;
   }
 
-  return makeFix(
-    document,
-    "Remove leading/trailing whitespace from attribute value",
-    edits,
-  );
+  return makeFix(document, "Remove extra whitespace from attribute value", [
+    {
+      range: attr.range,
+      newText: `${attr.leading}${attr.name}${attr.separator}${attr.quote}${value}${attr.quote}`,
+    },
+  ]);
 }
 
 /**
@@ -1283,56 +1150,24 @@ function createSpecCharEscapeFix(
   document: TextDocument,
   diagnostic: Diagnostic,
 ): CodeAction | null {
-  const source = getDiagnosticLine(document, diagnostic);
-  if (!source) {
+  // HTMLHint reports the exact position of the character, and names it in the message
+  const charMatch = getDiagnosticMessage(diagnostic).match(/\[ ([<>]) \]/);
+  if (!charMatch) {
     return null;
   }
-  const { text: line, lineIndex, col: diagnosticCol } = source;
 
-  // Find unescaped special characters that need to be escaped
-  // We need to be careful not to escape characters that are already in HTML tags or attributes
-  const specialCharPattern = /([<>])/g;
-  let match;
-  const edits: TextEdit[] = [];
-
-  while ((match = specialCharPattern.exec(line)) !== null) {
-    const startCol = match.index;
-    const endCol = startCol + match[1].length;
-    const char = match[1];
-
-    // Check if this match is at or near the diagnostic position
-    if (Math.abs(startCol - diagnosticCol) <= 5) {
-      // Determine if this character is inside a tag (should not be escaped)
-      const beforeMatch = line.substring(0, startCol);
-      const lastOpenBracket = beforeMatch.lastIndexOf("<");
-      const lastCloseBracket = beforeMatch.lastIndexOf(">");
-
-      // If we're inside a tag (after < but before >), don't escape
-      if (lastOpenBracket > lastCloseBracket) {
-        continue;
-      }
-
-      const startPos = { line: lineIndex, character: startCol };
-      const endPos = { line: lineIndex, character: endCol };
-
-      // Map characters to their HTML entities
-      const entityMap: { [key: string]: string } = {
-        "<": "&lt;",
-        ">": "&gt;",
-      };
-
-      const replacement = entityMap[char];
-      if (replacement) {
-        edits.push({
-          range: { start: startPos, end: endPos },
-          newText: replacement,
-        });
-        break; // Only fix the first occurrence near the diagnostic
-      }
-    }
+  const start = diagnostic.range.start;
+  const end = { line: start.line, character: start.character + 1 };
+  if (document.getText({ start, end }) !== charMatch[1]) {
+    return null;
   }
 
-  return makeFix(document, "Escape special character", edits);
+  return makeFix(document, "Escape special character", [
+    {
+      range: { start, end },
+      newText: charMatch[1] === "<" ? "&lt;" : "&gt;",
+    },
+  ]);
 }
 
 /**
@@ -1489,18 +1324,23 @@ function findOpeningTag(
   }>,
   closingTag: (typeof tags)[0],
 ): (typeof tags)[0] | null {
-  // Find the most recent opening tag before this closing tag
-  let openingTag: (typeof tags)[0] | null = null;
+  // Walk backwards, skipping nested pairs, to find the matching opening tag
+  const ordered = tags
+    .filter((tag) => tag.selfClosing !== "/")
+    .sort((a, b) => a.startOffset - b.startOffset);
+  let depth = 0;
 
-  for (const tag of tags) {
-    if (!tag.isClosingTag && tag.startOffset < closingTag.startOffset) {
-      if (!openingTag || tag.startOffset > openingTag.startOffset) {
-        openingTag = tag;
-      }
+  for (let i = ordered.indexOf(closingTag) - 1; i >= 0; i--) {
+    if (ordered[i].isClosingTag) {
+      depth++;
+    } else if (depth === 0) {
+      return ordered[i];
+    } else {
+      depth--;
     }
   }
 
-  return openingTag;
+  return null;
 }
 
 /**
@@ -1520,18 +1360,23 @@ function findClosingTag(
   }>,
   openingTag: (typeof tags)[0],
 ): (typeof tags)[0] | null {
-  // Find the first closing tag after this opening tag
-  let closingTag: (typeof tags)[0] | null = null;
+  // Walk forwards, skipping nested pairs, to find the matching closing tag
+  const ordered = tags
+    .filter((tag) => tag.selfClosing !== "/")
+    .sort((a, b) => a.startOffset - b.startOffset);
+  let depth = 0;
 
-  for (const tag of tags) {
-    if (tag.isClosingTag && tag.startOffset > openingTag.startOffset) {
-      if (!closingTag || tag.startOffset < closingTag.startOffset) {
-        closingTag = tag;
-      }
+  for (let i = ordered.indexOf(openingTag) + 1; i < ordered.length; i++) {
+    if (!ordered[i].isClosingTag) {
+      depth++;
+    } else if (depth === 0) {
+      return ordered[i];
+    } else {
+      depth--;
     }
   }
 
-  return closingTag;
+  return null;
 }
 
 /**
@@ -1889,119 +1734,47 @@ function createFormMethodRequireFix(
 /**
  * Create auto-fix action for empty-tag-not-self-closed rule
  *
- * This fixes void HTML elements by converting them to proper self-closing format.
- * Void elements should be self-closing and never have closing tags.
- * Only applies to void HTML elements (br, img, hr, input, etc.).
+ * The rule reports void HTML elements (br, img, hr, input, etc.) written with
+ * self-closing syntax. The fix removes the self-closing slash.
  *
  * Example transformations:
- * - <br> → <br/>
- * - <img src="test.jpg"> → <img src="test.jpg"/>
- * - <hr> → <hr/>
+ * - <br/> → <br>
+ * - <img src="test.jpg" /> → <img src="test.jpg">
  */
 function createEmptyTagNotSelfClosedFix(
   document: TextDocument,
   diagnostic: Diagnostic,
 ): CodeAction | null {
-  trace(
-    `[DEBUG] createEmptyTagNotSelfClosedFix called with diagnostic: ${JSON.stringify(diagnostic)}`,
-  );
-
-  const text = document.getText();
-  const diagnosticOffset = document.offsetAt(diagnostic.range.start);
-
-  // List of void elements that should be self-closing
-  const voidElements = [
-    "area",
-    "base",
-    "br",
-    "col",
-    "embed",
-    "hr",
-    "img",
-    "input",
-    "link",
-    "meta",
-    "source",
-    "track",
-    "wbr",
-  ];
-
-  // Find the tag boundaries around the diagnostic position
-  const tagBoundaries = findTagBoundaries(text, diagnosticOffset);
-  if (!tagBoundaries) {
-    trace(
-      `[DEBUG] createEmptyTagNotSelfClosedFix: Could not find tag boundaries`,
-    );
+  // The rule reports void elements written with self-closing syntax, e.g. <br />
+  const offset = findDiagnosticRawOffset(document, diagnostic);
+  if (offset === -1) {
+    trace(`[DEBUG] createEmptyTagNotSelfClosedFix: Tag not found`);
     return null;
   }
 
-  const { tagStart, tagEnd } = tagBoundaries;
-
-  // Extract the content around the diagnostic position to find void elements
-  const searchStart = Math.max(0, tagStart - 50);
-  const searchEnd = Math.min(text.length, tagEnd + 50);
-  const searchText = text.substring(searchStart, searchEnd);
-
-  // Pattern to match void elements that are not self-closing: <tagname> or <tagname attributes>
-  const voidElementPattern = /<(\w+)(\s[^>]*?)?\s*>/gi;
-  let match;
-
-  while ((match = voidElementPattern.exec(searchText)) !== null) {
-    const matchStart = searchStart + match.index;
-    const matchEnd = matchStart + match[0].length;
-    const tagName = match[1].toLowerCase();
-    const attributes = match[2] || "";
-    const fullMatch = match[0];
-
-    // Skip if already self-closing
-    if (fullMatch.endsWith("/>")) {
-      continue;
-    }
-
-    // Check if this match contains our diagnostic position
-    if (matchStart <= diagnosticOffset && diagnosticOffset <= matchEnd) {
-      // Verify this is a void element
-      if (!voidElements.includes(tagName)) {
-        trace(
-          `[DEBUG] createEmptyTagNotSelfClosedFix: ${tagName} is not a void element`,
-        );
-        return null;
-      }
-
-      trace(
-        `[DEBUG] createEmptyTagNotSelfClosedFix: Found non-self-closing ${tagName} tag at position ${matchStart}-${matchEnd}`,
-      );
-
-      // Create the self-closing replacement
-      const selfClosingTag = attributes.trim()
-        ? `<${tagName}${attributes} />`
-        : `<${tagName} />`;
-
-      const edit: TextEdit = {
-        range: {
-          start: document.positionAt(matchStart),
-          end: document.positionAt(matchEnd),
-        },
-        newText: selfClosingTag,
-      };
-
-      trace(
-        `[DEBUG] createEmptyTagNotSelfClosedFix: Will replace "${fullMatch}" with "${selfClosingTag}"`,
-      );
-
-      return makeFix(
-        document,
-        `Convert ${tagName} tag to self-closing`,
-        [edit],
-        diagnostic,
-      );
-    }
+  const raw: string = diagnostic.data.raw;
+  const tagMatch = raw.match(/^<([^\s/>]+)/);
+  const closeMatch = raw.match(/\s*\/>$/);
+  if (!tagMatch || !closeMatch) {
+    trace(`[DEBUG] createEmptyTagNotSelfClosedFix: Tag is not self-closed`);
+    return null;
   }
 
-  trace(
-    `[DEBUG] createEmptyTagNotSelfClosedFix: No matching empty tag pair found`,
+  const tagName = tagMatch[1].toLowerCase();
+  return makeFix(
+    document,
+    `Remove self-closing syntax from ${tagName} tag`,
+    [
+      {
+        range: {
+          start: document.positionAt(offset + closeMatch.index!),
+          end: document.positionAt(offset + raw.length),
+        },
+        newText: ">",
+      },
+    ],
+    diagnostic,
   );
-  return null;
 }
 
 /**
@@ -2031,6 +1804,51 @@ function findDiagnosticRawOffset(
     return before;
   }
   return diagnosticOffset - before <= after - diagnosticOffset ? before : after;
+}
+
+/**
+ * Parse the attribute reported by an attribute-level diagnostic. HTMLHint reports the
+ * attribute's raw source including its leading whitespace, e.g. ` class='a'` or ` DISABLED`.
+ */
+function getDiagnosticAttribute(
+  document: TextDocument,
+  diagnostic: Diagnostic,
+): {
+  offset: number;
+  range: Diagnostic["range"];
+  leading: string;
+  name: string;
+  separator: string | undefined;
+  quote: string;
+  value: string;
+} | null {
+  const offset = findDiagnosticRawOffset(document, diagnostic);
+  if (offset === -1) {
+    return null;
+  }
+
+  const raw: string = diagnostic.data.raw;
+  const attrMatch = raw.match(
+    /^(\s*)([^\s"'>/=]+)(?:(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?$/,
+  );
+  if (!attrMatch) {
+    return null;
+  }
+
+  const quote =
+    attrMatch[4] !== undefined ? '"' : attrMatch[5] !== undefined ? "'" : "";
+  return {
+    offset,
+    range: {
+      start: document.positionAt(offset),
+      end: document.positionAt(offset + raw.length),
+    },
+    leading: attrMatch[1],
+    name: attrMatch[2],
+    separator: attrMatch[3],
+    quote,
+    value: attrMatch[4] ?? attrMatch[5] ?? attrMatch[6] ?? "",
+  };
 }
 
 /**

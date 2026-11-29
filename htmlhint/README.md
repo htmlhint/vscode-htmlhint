@@ -36,11 +36,11 @@ The extension provides automatic fixes for many common HTML issues. Currently su
 - **`attr-value-double-quotes`** - Converts single quotes to double quotes in attributes
 - **`attr-value-no-duplication`** - Removes duplicate values within attributes (e.g., `class="btn btn primary"` → `class="btn primary"`)
 - **`attr-value-single-quotes`** - Converts double quotes to single quotes in attributes
-- **`attr-whitespace`** - Removes leading and trailing whitespace from attribute values
+- **`attr-whitespace`** - Removes leading, trailing and repeated whitespace from attribute values
 - **`button-type-require`** - Adds type attribute to buttons
 - **`doctype-first`** - Adds DOCTYPE declaration at the beginning
 - **`doctype-html5`** - Updates DOCTYPE to HTML5
-- **`empty-tag-not-self-closed`** - Converts void elements to self-closing format (e.g., `<br>` → `<br/>`)
+- **`empty-tag-not-self-closed`** - Removes self-closing syntax from void elements (e.g., `<br/>` → `<br>`)
 - **`form-method-require`** - Adds empty method attribute to forms
 - **`frame-title-require`** - Adds `aria-label` attribute to `<frame>` and `<iframe>` tags
 - **`html-lang-require`** - Adds `lang` attribute to `<html>` tag
