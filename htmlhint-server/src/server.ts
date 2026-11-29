@@ -920,12 +920,18 @@ function createAltRequireFix(
     return null;
   }
 
-  // Insert before the closing > or />, keeping any whitespace before it
+  // Insert before the closing > or />, keeping any whitespace before it.
+  // A slash directly after an unquoted value is part of the value (src=a/>),
+  // so in that case insert before the > only.
   const closeMatch = masked.match(/\s*\/?>$/);
   if (!closeMatch) {
     return null;
   }
-  const insertPosition = document.positionAt(offset + closeMatch.index!);
+  const slashInValue =
+    closeMatch[0] === "/>" &&
+    /=\s*[^\s"'=<>`]+$/.test(masked.slice(0, closeMatch.index));
+  const insertOffset = slashInValue ? raw.length - 1 : closeMatch.index!;
+  const insertPosition = document.positionAt(offset + insertOffset);
 
   return makeFix(document, "Add alt attribute", [
     {
@@ -1232,75 +1238,38 @@ function createTagNoObsoleteFix(
     }
   }
 
-  // Find the diagnostic position
-  const diagnosticLine = diagnostic.data.line - 1;
-  const diagnosticCol = diagnostic.data.col - 1;
+  // Find the reported tag from the diagnostic's raw text
+  const rawOffset = findDiagnosticRawOffset(document, diagnostic);
+  const reportedTag = acronymTags.find((tag) => tag.startOffset === rawOffset);
 
-  // Find the closest acronym tag to the diagnostic position
-  let closestTag: (typeof acronymTags)[0] | null = null;
-  let minDistance = Infinity;
-
-  for (const tag of acronymTags) {
-    const distance =
-      Math.abs(tag.line - diagnosticLine) +
-      Math.abs(tag.column - diagnosticCol);
-    if (distance < minDistance) {
-      minDistance = distance;
-      closestTag = tag;
-    }
-  }
-
-  if (!closestTag || minDistance > 20) {
-    trace(`[DEBUG] createTagNoObsoleteFix: No close acronym tag found`);
+  if (!reportedTag) {
+    trace(`[DEBUG] createTagNoObsoleteFix: Reported acronym tag not found`);
     return null;
   }
 
-  // If this is a self-closing tag, just convert it
-  if (closestTag.selfClosing === "/") {
-    const startPos = document.positionAt(closestTag.startOffset);
-    const endPos = document.positionAt(closestTag.endOffset);
-
+  const replaceTag = (tag: (typeof acronymTags)[0]) => {
     edits.push({
-      range: { start: startPos, end: endPos },
-      newText: `<abbr${closestTag.attributes} />`,
+      range: {
+        start: document.positionAt(tag.startOffset),
+        end: document.positionAt(tag.endOffset),
+      },
+      newText: tag.isClosingTag
+        ? "</abbr>"
+        : tag.selfClosing === "/"
+          ? `<abbr${tag.attributes} />`
+          : `<abbr${tag.attributes}>`,
     });
-  } else if (closestTag.isClosingTag) {
-    // If this is a closing tag, find its opening tag
-    const openingTag = findOpeningTag(acronymTags, closestTag);
-    if (openingTag) {
-      // Convert both opening and closing tags
-      const openingStartPos = document.positionAt(openingTag.startOffset);
-      const openingEndPos = document.positionAt(openingTag.endOffset);
-      const closingStartPos = document.positionAt(closestTag.startOffset);
-      const closingEndPos = document.positionAt(closestTag.endOffset);
+  };
 
-      edits.push({
-        range: { start: openingStartPos, end: openingEndPos },
-        newText: `<abbr${openingTag.attributes}>`,
-      });
-      edits.push({
-        range: { start: closingStartPos, end: closingEndPos },
-        newText: "</abbr>",
-      });
-    }
-  } else {
-    // If this is an opening tag, find its closing tag
-    const closingTag = findClosingTag(acronymTags, closestTag);
-    if (closingTag) {
-      // Convert both opening and closing tags
-      const openingStartPos = document.positionAt(closestTag.startOffset);
-      const openingEndPos = document.positionAt(closestTag.endOffset);
-      const closingStartPos = document.positionAt(closingTag.startOffset);
-      const closingEndPos = document.positionAt(closingTag.endOffset);
-
-      edits.push({
-        range: { start: openingStartPos, end: openingEndPos },
-        newText: `<abbr${closestTag.attributes}>`,
-      });
-      edits.push({
-        range: { start: closingStartPos, end: closingEndPos },
-        newText: "</abbr>",
-      });
+  // Convert the reported tag and, when it has one, its matching partner.
+  // An unclosed or unopened acronym is converted on its own.
+  replaceTag(reportedTag);
+  if (reportedTag.selfClosing !== "/") {
+    const partner = reportedTag.isClosingTag
+      ? findOpeningTag(acronymTags, reportedTag)
+      : findClosingTag(acronymTags, reportedTag);
+    if (partner) {
+      replaceTag(partner);
     }
   }
 
@@ -1797,6 +1766,11 @@ function findDiagnosticRawOffset(
   const before = text.lastIndexOf(raw, diagnosticOffset);
   const after = text.indexOf(raw, diagnosticOffset);
 
+  // A copy that contains the reported position is the one reported, even when
+  // the next copy starts closer (e.g. "<img><img>" is reported 4 characters in)
+  if (before !== -1 && before + raw.length > diagnosticOffset) {
+    return before;
+  }
   if (before === -1) {
     return after;
   }

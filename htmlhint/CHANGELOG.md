@@ -9,7 +9,7 @@ All notable changes to the "vscode-htmlhint" extension will be documented in thi
 - Fix `empty-tag-not-self-closed` autofix, which never appeared because it tried to add self-closing syntax instead of removing it
 - Fix `spec-char-escape` autofix escaping the `<` of a nearby tag instead of the reported character
 - Fix `alt-require`, `attr-lowercase`, `attr-no-unnecessary-whitespace`, `attr-value-double-quotes`, `attr-whitespace` and `tagname-lowercase` autofixes changing a neighbouring attribute or tag instead of the reported one
-- Fix `tag-no-obsolete` autofix pairing the wrong tags when `<acronym>` elements are nested
+- Fix `tag-no-obsolete` autofix pairing the wrong tags when `<acronym>` elements are nested, and converting a nearby `<acronym>` when another obsolete tag such as `<frame>` was reported
 
 ### v1.17.0 (2026-09-23)
 
