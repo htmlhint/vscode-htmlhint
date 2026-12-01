@@ -929,7 +929,7 @@ function createAltRequireFix(
   }
   const slashInValue =
     closeMatch[0] === "/>" &&
-    /=\s*[^\s"'=<>`]+$/.test(masked.slice(0, closeMatch.index));
+    /=\s*[^\s"'>]+$/.test(masked.slice(0, closeMatch.index));
   const insertOffset = slashInValue ? raw.length - 1 : closeMatch.index!;
   const insertPosition = document.positionAt(offset + insertOffset);
 
@@ -1803,7 +1803,7 @@ function getDiagnosticAttribute(
 
   const raw: string = diagnostic.data.raw;
   const attrMatch = raw.match(
-    /^(\s*)([^\s"'>/=]+)(?:(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?$/,
+    /^(\s*)([^\s"'>/=]+)(?:(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?$/,
   );
   if (!attrMatch) {
     return null;
