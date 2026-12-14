@@ -41,11 +41,30 @@ import { URI } from "vscode-uri";
 import ignore from "ignore";
 import stripJsonComments from "strip-json-comments";
 
-// Cache for gitignore patterns to avoid repeatedly parsing .gitignore files
-const gitignoreCache: Map<string, ReturnType<typeof ignore>> = new Map();
+// Cache for parsed .gitignore files by path; null means the file doesn't exist
+const gitignoreCache: Map<string, ReturnType<typeof ignore> | null> = new Map();
 
 // Cache for workspace root detection to avoid repeated filesystem calls
 const workspaceRootCache: Map<string, string | null> = new Map();
+
+// The validation error last shown for each document, so the same error isn't shown
+// again on every keystroke. A document's entry is removed once it validates without
+// an error, so the error is shown again if it comes back. Also cleared when the
+// settings or a config file change.
+const shownErrors: Map<string, string> = new Map();
+
+function showValidationError(
+  connection: Connection,
+  uri: string,
+  message: string,
+): void {
+  // Several documents usually fail with the same configuration error
+  const alreadyShown = [...shownErrors.values()].includes(message);
+  shownErrors.set(uri, message);
+  if (!alreadyShown) {
+    connection.window.showErrorMessage(message);
+  }
+}
 
 interface HtmlHintSettings {
   configFile: string;
@@ -358,21 +377,11 @@ function validateAllTextDocuments(
     return;
   }
 
-  // Collect all errors and send them together instead of using ErrorMessageTracker
-  const errors: string[] = [];
+  // validateTextDocument shows each distinct error once
   documents.forEach((document) => {
-    try {
-      trace(`[DEBUG] Revalidating document: ${document.uri}`);
-      validateTextDocument(connection, document);
-    } catch (err) {
-      errors.push(getErrorMessage(err, document));
-    }
+    trace(`[DEBUG] Revalidating document: ${document.uri}`);
+    validateTextDocument(connection, document);
   });
-
-  // Send all errors at once if there are any
-  if (errors.length > 0) {
-    connection.window.showErrorMessage(errors.join("\n"));
-  }
 
   trace(`[DEBUG] validateAllTextDocuments completed`);
 }
@@ -383,8 +392,13 @@ function validateTextDocument(
 ): void {
   try {
     doValidate(connection, document);
+    shownErrors.delete(document.uri);
   } catch (err) {
-    connection.window.showErrorMessage(getErrorMessage(err, document));
+    showValidationError(
+      connection,
+      document.uri,
+      getErrorMessage(err, document),
+    );
   }
 }
 
@@ -436,23 +450,10 @@ function makeFix(
 }
 
 /**
- * Get the source line a diagnostic was reported on, with 0-based line and column
+ * The line ending used by the document, so inserted lines match the existing ones
  */
-function getDiagnosticLine(
-  document: TextDocument,
-  diagnostic: Diagnostic,
-): { text: string; lineIndex: number; col: number } | null {
-  const { line, col } = diagnostic.data;
-  if (typeof line !== "number" || typeof col !== "number") {
-    return null;
-  }
-
-  const text = document.getText().split("\n")[line - 1];
-  if (!text) {
-    return null;
-  }
-
-  return { text, lineIndex: line - 1, col: col - 1 };
+function getEol(document: TextDocument): string {
+  return document.getText().includes("\r\n") ? "\r\n" : "\n";
 }
 
 /**
@@ -466,22 +467,24 @@ function createHtmlLangRequireFix(
     `[DEBUG] createHtmlLangRequireFix called with diagnostic: ${JSON.stringify(diagnostic)}`,
   );
 
-  const text = document.getText();
-  const htmlTagMatch = text.match(/<html(\s[^>]*)?>/i);
-
-  if (!htmlTagMatch) {
+  // The raw text is the reported <html> tag, so an <html> inside a comment
+  // or script earlier in the document isn't edited instead
+  const htmlTagStart = findDiagnosticRawOffset(document, diagnostic);
+  const htmlTag: string = diagnostic.data?.raw ?? "";
+  if (htmlTagStart === -1 || !/^<html(?=[\s/>])/i.test(htmlTag)) {
     trace(`[DEBUG] createHtmlLangRequireFix: No html tag found`);
     return null;
   }
-
-  const htmlTagStart = htmlTagMatch.index!;
-  const htmlTag = htmlTagMatch[0];
   trace(
     `[DEBUG] createHtmlLangRequireFix: Found html tag at index ${htmlTagStart}: ${htmlTag}`,
   );
 
-  // Check if lang attribute already exists
-  const langAttrMatch = htmlTag.match(/\slang\s*=\s*["'][^"']*["']/i);
+  // Check if lang attribute already exists, even without a value or quotes; the rule
+  // also reports an empty or invalid lang, and a second lang attribute won't fix that.
+  // Quoted values are blanked out so e.g. title="a lang=b" doesn't count.
+  const langAttrMatch = htmlTag
+    .replace(/"[^"]*"|'[^']*'/g, '""')
+    .match(/\slang(\s*=|[\s/>])/i);
   if (langAttrMatch) {
     trace(`[DEBUG] createHtmlLangRequireFix: Lang attribute already exists`);
     return null; // Lang attribute already exists
@@ -534,10 +537,10 @@ function createTitleRequireFix(
     const metaCharsetEnd =
       headStart + metaCharsetMatch.index! + metaCharsetMatch[0].length;
     insertPosition = metaCharsetEnd;
-    newText = "\n    <title>Document</title>";
+    newText = `${getEol(document)}    <title>Document</title>`;
   } else {
     insertPosition = headStart;
-    newText = "\n    <title>Document</title>";
+    newText = `${getEol(document)}    <title>Document</title>`;
   }
 
   const position = document.positionAt(insertPosition);
@@ -644,7 +647,7 @@ function createDoctypeFirstFix(
   return makeFix(document, "Add DOCTYPE html declaration", [
     {
       range: { start: insertPosition, end: insertPosition },
-      newText: "<!doctype html>\n",
+      newText: `<!doctype html>${getEol(document)}`,
     },
   ]);
 }
@@ -706,7 +709,8 @@ function createMetaCharsetRequireFix(
   const insertPosition = headStart;
   const shouldSelfClose = isRuleEnabledForDocument(document, "tag-self-close");
   const newText =
-    '\n    <meta charset="UTF-8"' + (shouldSelfClose ? " />" : ">");
+    `${getEol(document)}    <meta charset="UTF-8"` +
+    (shouldSelfClose ? " />" : ">");
 
   const position = document.positionAt(insertPosition);
   return makeFix(document, 'Add <meta charset="UTF-8"> tag', [
@@ -747,7 +751,7 @@ function createMetaViewportRequireFix(
   trace(
     `[DEBUG] createMetaViewportRequireFix: tag-self-close enabled=${shouldSelfClose}`,
   );
-  const viewportSnippet = `\n    <meta name="viewport" content="width=device-width"${shouldSelfClose ? " />" : ">"}`;
+  const viewportSnippet = `${getEol(document)}    <meta name="viewport" content="width=device-width"${shouldSelfClose ? " />" : ">"}`;
 
   let insertPosition: number;
 
@@ -800,7 +804,7 @@ function createMetaDescriptionRequireFix(
   let insertPosition: number;
   const shouldSelfClose = isRuleEnabledForDocument(document, "tag-self-close");
   const descriptionSnippet =
-    '\n    <meta name="description" content=""' +
+    `${getEol(document)}    <meta name="description" content=""` +
     (shouldSelfClose ? " />" : ">");
 
   if (metaViewportMatch) {
@@ -862,7 +866,8 @@ function createLinkRelCanonicalRequireFix(
   let insertPosition: number;
   const shouldSelfClose = isRuleEnabledForDocument(document, "tag-self-close");
   const canonicalSnippet =
-    '\n    <link rel="canonical" href=""' + (shouldSelfClose ? " />" : ">");
+    `${getEol(document)}    <link rel="canonical" href=""` +
+    (shouldSelfClose ? " />" : ">");
 
   if (metaDescriptionMatch) {
     // Insert after description meta tag
@@ -948,46 +953,45 @@ function createButtonTypeRequireFix(
   document: TextDocument,
   diagnostic: Diagnostic,
 ): CodeAction | null {
-  const source = getDiagnosticLine(document, diagnostic);
-  if (!source) {
+  // The raw text is the whole start tag, which may span several lines
+  const offset = findDiagnosticRawOffset(document, diagnostic);
+  if (offset === -1) {
     return null;
   }
-  const { text: line, lineIndex, col: diagnosticCol } = source;
 
-  // Find button tags missing type attribute
-  const buttonPattern = /<button(\s[^>]*)?>/gi;
-  let match;
-  const edits: TextEdit[] = [];
-
-  while ((match = buttonPattern.exec(line)) !== null) {
-    const startCol = match.index;
-    const endCol = startCol + match[0].length;
-    const attributes = match[1] || "";
-
-    // Check if this match is at or near the diagnostic position
-    if (Math.abs(startCol - diagnosticCol) <= 15) {
-      // Check if type attribute already exists
-      if (
-        /(^|\s)type\s*=/i.test(attributes.replace(/"[^"]*"|'[^']*'/g, '""'))
-      ) {
-        break;
-      }
-
-      const startPos = { line: lineIndex, character: startCol };
-      const endPos = { line: lineIndex, character: endCol };
-
-      // Add type="button" attribute
-      const newText = `<button${attributes} type="button">`;
-
-      edits.push({
-        range: { start: startPos, end: endPos },
-        newText: newText,
-      });
-      break;
-    }
+  const raw: string = diagnostic.data.raw;
+  const tagMatch = raw.match(/^<button(?=[\s/>])/i);
+  if (!tagMatch) {
+    return null;
   }
 
-  return makeFix(document, 'Add type="button" attribute', edits);
+  // Blank out quoted values so their contents can't be mistaken for attributes
+  const masked = raw.replace(/"[^"]*"|'[^']*'/g, (value) =>
+    value.replace(/[^"']/g, "_"),
+  );
+
+  // The rule also reports an invalid type; don't add a second type attribute
+  if (/\stype(\s*=|[\s/>])/i.test(masked)) {
+    return null;
+  }
+
+  // Insert before the closing > or />, keeping any whitespace before it.
+  // A slash directly after an unquoted value is part of the value.
+  const closeMatch = masked.match(/\s*\/?>$/);
+  if (!closeMatch) {
+    return null;
+  }
+  const slashInValue =
+    closeMatch[0] === "/>" &&
+    /=\s*[^\s"'>]+$/.test(masked.slice(0, closeMatch.index));
+  const insertOffset = slashInValue ? raw.length - 1 : closeMatch.index!;
+  const insertPosition = document.positionAt(offset + insertOffset);
+  return makeFix(document, 'Add type="button" attribute', [
+    {
+      range: { start: insertPosition, end: insertPosition },
+      newText: ' type="button"',
+    },
+  ]);
 }
 
 /**
@@ -1438,9 +1442,11 @@ function createAttrNoDuplicationFix(
   const tagContent = text.substring(tagStart, tagEnd + 1);
   trace(`[DEBUG] createAttrNoDuplicationFix: Found tag: ${tagContent}`);
 
-  // Parse attributes from the tag
-  // This regex matches attribute="value" or attribute='value' or attribute=value
-  const attrPattern = /(\w+(?:-\w+)*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
+  // Parse attributes from the tag: attribute="value", attribute='value' or attribute=value.
+  // The name must follow whitespace and may contain characters such as ":" so that
+  // e.g. the "href" in xlink:href isn't taken for a separate attribute
+  const attrPattern =
+    /(?<=\s)([^\s"'>/=]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
   const attributes: Array<{
     name: string;
     value: string;
@@ -1574,7 +1580,10 @@ function createAttrValueNoDuplicationFix(
     : null;
 
   // Parse attributes from the tag to find the one with duplicate values
-  const attrPattern = /(\w+(?:-\w+)*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
+  // The name must follow whitespace and may contain characters such as ":" so that
+  // e.g. the "href" in xlink:href isn't taken for a separate attribute
+  const attrPattern =
+    /(?<=\s)([^\s"'>/=]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
   let match;
   const edits: TextEdit[] = [];
 
@@ -1656,8 +1665,11 @@ function createFormMethodRequireFix(
     return null;
   }
 
-  // Check if method attribute already exists
-  const methodAttrMatch = tagContent.match(/\bmethod\s*=/i);
+  // Check if method attribute already exists. Quoted values are blanked out and
+  // the name must follow whitespace, so data-method="..." doesn't count.
+  const methodAttrMatch = tagContent
+    .replace(/"[^"]*"|'[^']*'/g, '""')
+    .match(/\smethod(\s*=|[\s/>])/i);
   if (methodAttrMatch) {
     trace(
       `[DEBUG] createFormMethodRequireFix: Method attribute already exists`,
@@ -2084,7 +2096,7 @@ function createDisableNextLineAction(
   }
 
   const indent = lineText.match(/^\s*/)?.[0] ?? "";
-  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const eol = getEol(document);
 
   return makeFix(
     document,
@@ -2232,6 +2244,7 @@ documents.onDidChangeContent((event) => {
 documents.onDidClose((event) => {
   const uri = event.document.uri;
   trace(`[DEBUG] Document closed: ${uri}`);
+  shownErrors.delete(uri);
   connection.sendDiagnostics({ uri, diagnostics: [] });
 });
 
@@ -2254,6 +2267,9 @@ connection.onDidChangeConfiguration((params) => {
       // Clear gitignore cache when settings change
       gitignoreCache.clear();
 
+      // Show validation errors again for the new settings
+      shownErrors.clear();
+
       // Clear workspace root cache when settings change
       workspaceRootCache.clear();
 
@@ -2270,6 +2286,7 @@ connection.onDidChangeConfiguration((params) => {
         });
         gitignoreCache.clear();
         workspaceRootCache.clear();
+        shownErrors.clear();
         validateAllTextDocuments(connection, documents.all());
       }
     });
@@ -2326,6 +2343,7 @@ connection.onDidChangeWatchedFiles((params) => {
   }
 
   if (shouldRevalidate) {
+    shownErrors.clear();
     trace(`[DEBUG] Triggering revalidation of all documents`);
     // Force revalidation of all documents
     validateAllTextDocuments(connection, documents.all());
@@ -2520,34 +2538,74 @@ connection.onRequest(
 connection.listen();
 
 /**
- * Check if a file should be ignored based on .gitignore patterns
+ * Load and cache the patterns of the .gitignore file in the given directory
+ */
+function getGitignore(dir: string): ReturnType<typeof ignore> | null {
+  const gitignorePath = path.join(dir, ".gitignore");
+  if (gitignoreCache.has(gitignorePath)) {
+    return gitignoreCache.get(gitignorePath);
+  }
+
+  const ig = fs.existsSync(gitignorePath)
+    ? ignore().add(fs.readFileSync(gitignorePath, "utf8"))
+    : null;
+  gitignoreCache.set(gitignorePath, ig);
+  return ig;
+}
+
+/**
+ * Check if a file should be ignored based on .gitignore patterns. Like Git, every
+ * .gitignore from the workspace root down to the file's folder is applied, each
+ * relative to its own folder, with deeper files taking precedence.
  */
 function shouldIgnoreFile(filePath: string, workspaceRoot: string): boolean {
   try {
-    // Find the .gitignore file in the workspace root
-    const gitignorePath = path.join(workspaceRoot, ".gitignore");
-
-    if (!fs.existsSync(gitignorePath)) {
-      return false; // No .gitignore file, so don't ignore anything
+    const dirs: string[] = [];
+    let dir = path.dirname(filePath);
+    while (true) {
+      dirs.unshift(dir);
+      if (dir === workspaceRoot) {
+        break;
+      }
+      const parentDir = path.dirname(dir);
+      if (parentDir === dir) {
+        // The file is not inside the workspace root
+        return false;
+      }
+      dir = parentDir;
     }
 
-    // Check cache first
-    if (gitignoreCache.has(workspaceRoot)) {
-      const ig = gitignoreCache.get(workspaceRoot);
-      const relativePath = path.relative(workspaceRoot, filePath);
-      return ig.ignores(relativePath);
+    // Whether a path is ignored by the .gitignore files of the given folders
+    const isIgnored = (
+      target: string,
+      gitignoreDirs: string[],
+      isDir: boolean,
+    ): boolean => {
+      let ignored = false;
+      for (const gitignoreDir of gitignoreDirs) {
+        const ig = getGitignore(gitignoreDir);
+        if (!ig) {
+          continue;
+        }
+        const relativePath = path.relative(gitignoreDir, target);
+        const result = ig.test(isDir ? `${relativePath}/` : relativePath);
+        if (result.ignored) {
+          ignored = true;
+        } else if (result.unignored) {
+          ignored = false;
+        }
+      }
+      return ignored;
+    };
+
+    // Like Git, a file can't be re-included by a negation in a deeper .gitignore
+    // once one of its parent folders is ignored
+    for (let i = 1; i < dirs.length; i++) {
+      if (isIgnored(dirs[i], dirs.slice(0, i), true)) {
+        return true;
+      }
     }
-
-    // Parse .gitignore file
-    const gitignoreContent = fs.readFileSync(gitignorePath, "utf8");
-    const ig = ignore().add(gitignoreContent);
-
-    // Cache the parsed patterns
-    gitignoreCache.set(workspaceRoot, ig);
-
-    // Check if the file should be ignored
-    const relativePath = path.relative(workspaceRoot, filePath);
-    return ig.ignores(relativePath);
+    return isIgnored(filePath, dirs, false);
   } catch (error) {
     trace(`[DEBUG] Error checking .gitignore for ${filePath}: ${error}`);
     return false; // On error, don't ignore the file
@@ -2555,36 +2613,33 @@ function shouldIgnoreFile(filePath: string, workspaceRoot: string): boolean {
 }
 
 /**
- * Find the workspace root directory by looking for .git directory or .gitignore file
+ * Find the workspace root directory: the closest folder containing .git, or when
+ * the file isn't in a Git repository, the closest folder containing a .gitignore file.
+ * A .gitignore in a subfolder must not hide the ones in the folders above it.
  */
 function findWorkspaceRoot(filePath: string): string | null {
   try {
-    // Check cache first
     const cacheKey = path.dirname(filePath);
     if (workspaceRootCache.has(cacheKey)) {
       return workspaceRootCache.get(cacheKey);
     }
 
-    let currentDir = path.dirname(filePath);
-    const rootDir = path.parse(filePath).root;
-    const visitedDirs = new Set<string>();
+    let gitRoot: string | null = null;
+    let closestGitignoreDir: string | null = null;
+    let currentDir = cacheKey;
 
-    while (currentDir !== rootDir && !visitedDirs.has(currentDir)) {
-      visitedDirs.add(currentDir);
-
-      // Check for .git directory or .gitignore file
-      const gitPath = path.join(currentDir, ".git");
-      const gitignorePath = path.join(currentDir, ".gitignore");
-
-      if (fs.existsSync(gitPath) || fs.existsSync(gitignorePath)) {
-        // Cache the result for this directory and all its subdirectories
-        visitedDirs.forEach((dir) => {
-          workspaceRootCache.set(dir, currentDir);
-        });
-        return currentDir;
+    while (true) {
+      if (fs.existsSync(path.join(currentDir, ".git"))) {
+        gitRoot = currentDir;
+        break;
+      }
+      if (
+        closestGitignoreDir === null &&
+        fs.existsSync(path.join(currentDir, ".gitignore"))
+      ) {
+        closestGitignoreDir = currentDir;
       }
 
-      // Move up one directory
       const parentDir = path.dirname(currentDir);
       if (parentDir === currentDir) {
         break; // Reached root
@@ -2592,12 +2647,9 @@ function findWorkspaceRoot(filePath: string): string | null {
       currentDir = parentDir;
     }
 
-    // Cache negative results too
-    visitedDirs.forEach((dir) => {
-      workspaceRootCache.set(dir, null);
-    });
-
-    return null; // No workspace root found
+    const root = gitRoot ?? closestGitignoreDir;
+    workspaceRootCache.set(cacheKey, root);
+    return root;
   } catch (error) {
     trace(`[DEBUG] Error finding workspace root for ${filePath}: ${error}`);
     return null;
