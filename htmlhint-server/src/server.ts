@@ -47,16 +47,23 @@ const gitignoreCache: Map<string, ReturnType<typeof ignore> | null> = new Map();
 // Cache for workspace root detection to avoid repeated filesystem calls
 const workspaceRootCache: Map<string, string | null> = new Map();
 
-// Validation errors already shown, so the same error isn't shown again on every
-// keystroke. Cleared when the settings or a config file change.
-const shownErrors: Set<string> = new Set();
+// The validation error last shown for each document, so the same error isn't shown
+// again on every keystroke. A document's entry is removed once it validates without
+// an error, so the error is shown again if it comes back. Also cleared when the
+// settings or a config file change.
+const shownErrors: Map<string, string> = new Map();
 
-function showErrorOnce(connection: Connection, message: string): void {
-  if (shownErrors.has(message)) {
-    return;
+function showValidationError(
+  connection: Connection,
+  uri: string,
+  message: string,
+): void {
+  // Several documents usually fail with the same configuration error
+  const alreadyShown = [...shownErrors.values()].includes(message);
+  shownErrors.set(uri, message);
+  if (!alreadyShown) {
+    connection.window.showErrorMessage(message);
   }
-  shownErrors.add(message);
-  connection.window.showErrorMessage(message);
 }
 
 interface HtmlHintSettings {
@@ -370,23 +377,11 @@ function validateAllTextDocuments(
     return;
   }
 
-  // Collect all errors and send them together instead of using ErrorMessageTracker
-  const errors: string[] = [];
+  // validateTextDocument shows each distinct error once
   documents.forEach((document) => {
-    try {
-      trace(`[DEBUG] Revalidating document: ${document.uri}`);
-      validateTextDocument(connection, document);
-    } catch (err) {
-      errors.push(getErrorMessage(err, document));
-    }
+    trace(`[DEBUG] Revalidating document: ${document.uri}`);
+    validateTextDocument(connection, document);
   });
-
-  // Send all errors at once if there are any
-  // Several documents usually fail with the same configuration error
-  const uniqueErrors = [...new Set(errors)];
-  if (uniqueErrors.length > 0) {
-    showErrorOnce(connection, uniqueErrors.join("\n"));
-  }
 
   trace(`[DEBUG] validateAllTextDocuments completed`);
 }
@@ -397,8 +392,13 @@ function validateTextDocument(
 ): void {
   try {
     doValidate(connection, document);
+    shownErrors.delete(document.uri);
   } catch (err) {
-    showErrorOnce(connection, getErrorMessage(err, document));
+    showValidationError(
+      connection,
+      document.uri,
+      getErrorMessage(err, document),
+    );
   }
 }
 
@@ -479,8 +479,12 @@ function createHtmlLangRequireFix(
     `[DEBUG] createHtmlLangRequireFix: Found html tag at index ${htmlTagStart}: ${htmlTag}`,
   );
 
-  // Check if lang attribute already exists
-  const langAttrMatch = htmlTag.match(/\slang\s*=\s*["'][^"']*["']/i);
+  // Check if lang attribute already exists, even without a value or quotes; the rule
+  // also reports an empty or invalid lang, and a second lang attribute won't fix that.
+  // Quoted values are blanked out so e.g. title="a lang=b" doesn't count.
+  const langAttrMatch = htmlTag
+    .replace(/"[^"]*"|'[^']*'/g, '""')
+    .match(/\slang(\s*=|[\s/>])/i);
   if (langAttrMatch) {
     trace(`[DEBUG] createHtmlLangRequireFix: Lang attribute already exists`);
     return null; // Lang attribute already exists
@@ -2240,6 +2244,7 @@ documents.onDidChangeContent((event) => {
 documents.onDidClose((event) => {
   const uri = event.document.uri;
   trace(`[DEBUG] Document closed: ${uri}`);
+  shownErrors.delete(uri);
   connection.sendDiagnostics({ uri, diagnostics: [] });
 });
 
@@ -2570,20 +2575,37 @@ function shouldIgnoreFile(filePath: string, workspaceRoot: string): boolean {
       dir = parentDir;
     }
 
-    let ignored = false;
-    for (const gitignoreDir of dirs) {
-      const ig = getGitignore(gitignoreDir);
-      if (!ig) {
-        continue;
+    // Whether a path is ignored by the .gitignore files of the given folders
+    const isIgnored = (
+      target: string,
+      gitignoreDirs: string[],
+      isDir: boolean,
+    ): boolean => {
+      let ignored = false;
+      for (const gitignoreDir of gitignoreDirs) {
+        const ig = getGitignore(gitignoreDir);
+        if (!ig) {
+          continue;
+        }
+        const relativePath = path.relative(gitignoreDir, target);
+        const result = ig.test(isDir ? `${relativePath}/` : relativePath);
+        if (result.ignored) {
+          ignored = true;
+        } else if (result.unignored) {
+          ignored = false;
+        }
       }
-      const result = ig.test(path.relative(gitignoreDir, filePath));
-      if (result.ignored) {
-        ignored = true;
-      } else if (result.unignored) {
-        ignored = false;
+      return ignored;
+    };
+
+    // Like Git, a file can't be re-included by a negation in a deeper .gitignore
+    // once one of its parent folders is ignored
+    for (let i = 1; i < dirs.length; i++) {
+      if (isIgnored(dirs[i], dirs.slice(0, i), true)) {
+        return true;
       }
     }
-    return ignored;
+    return isIgnored(filePath, dirs, false);
   } catch (error) {
     trace(`[DEBUG] Error checking .gitignore for ${filePath}: ${error}`);
     return false; // On error, don't ignore the file

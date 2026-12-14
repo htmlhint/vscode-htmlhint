@@ -13,9 +13,9 @@ All notable changes to the "vscode-htmlhint" extension will be documented in thi
 - Fix `button-type-require` autofix missing for tags that span several lines, and breaking the tag when an attribute value contains `>`
 - Fix `form-method-require` autofix not appearing when the form has an attribute such as `data-method`
 - Fix `attr-no-duplication` and `attr-value-no-duplication` autofixes editing the wrong attribute when a namespaced attribute such as `xlink:href` is present
-- Fix `html-lang-require` autofix editing an `<html>` inside a comment instead of the reported tag
+- Fix `html-lang-require` autofix editing an `<html>` inside a comment instead of the reported tag, and adding a second `lang` attribute when the existing one has no value or quotes
 - Fix autofixes that insert new lines using LF line endings in CRLF documents
-- Fix `htmlhint.ignoreGitignore` ignoring the root `.gitignore` for files in a folder that has its own `.gitignore`
+- Fix `htmlhint.ignoreGitignore` ignoring the root `.gitignore` for files in a folder that has its own `.gitignore`; as in Git, a file in an ignored folder stays ignored
 - Fix configuration errors being shown again on every keystroke
 
 ### v1.17.0 (2026-09-23)
