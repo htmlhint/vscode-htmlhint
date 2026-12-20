@@ -267,16 +267,23 @@ function loadConfigurationFile(configFile: string): HtmlHintConfig | null {
   trace(`[HTMLHint Debug] Attempting to load config file: ${configFile}`);
   if (fs.existsSync(configFile)) {
     trace(`[HTMLHint Debug] Config file exists, reading: ${configFile}`);
-    try {
-      const config = fs.readFileSync(configFile, "utf8");
-      ruleset = JSON.parse(stripJsonComments(config));
+    const config = stripJsonComments(fs.readFileSync(configFile, "utf8"));
+    // An empty file is treated as if it didn't exist
+    if (config.trim() !== "") {
+      try {
+        ruleset = JSON.parse(config);
+      } catch (e) {
+        trace(`[HTMLHint Debug] Failed to parse config file: ${e}`);
+        // Report the broken file instead of silently linting with other rules.
+        // Throwing also keeps it out of the cache, so it's read again once fixed.
+        throw new Error(
+          `The HTMLHint configuration file '${configFile}' could not be parsed: ${isErrorWithMessage(e) ? e.message : e}`,
+          { cause: e },
+        );
+      }
       trace(
         `[HTMLHint Debug] Successfully parsed config: ${JSON.stringify(ruleset)}`,
       );
-    } catch (e) {
-      trace(`[HTMLHint Debug] Failed to parse config file: ${e}`);
-      // Return null so the cache doesn't store a broken config
-      ruleset = null;
     }
   } else {
     trace(`[HTMLHint Debug] Config file does not exist: ${configFile}`);
@@ -2055,7 +2062,7 @@ function createDisableNextLineAction(
 
   const title = `Disable ${ruleId} for this line`;
   const previousLine = lineIndex > 0 ? lines[lineIndex - 1] : undefined;
-  // HTMLHint only honours the first directive on a line, wherever it appears
+  // HTMLHint only honors the first directive on a line, wherever it appears
   const existing = previousLine?.match(
     /<!--\s*htmlhint-(disable|enable)(-next-line)?(?:\s+([^\r\n]+?))?\s*-->/i,
   );
@@ -2209,7 +2216,15 @@ function doValidate(connection: Connection, document: TextDocument): void {
     const config = getConfiguration(fsPath);
     trace(`[DEBUG] Loaded config: ${JSON.stringify(config)}`);
 
-    const errors: htmlhint.Error[] = linter.verify(contents, config);
+    // HTMLHint adds the rules of an inline <!-- htmlhint ... --> comment to the ruleset
+    // it is given (or to its own default ruleset when given an empty one), so pass a
+    // copy; otherwise the cached config, and every other document, would get them too.
+    const ruleset: HtmlHintConfig = {
+      ...(Object.keys(config).length > 0
+        ? config
+        : (linter as { defaultRuleset?: HtmlHintConfig }).defaultRuleset),
+    };
+    const errors: htmlhint.Error[] = linter.verify(contents, ruleset);
     trace(`[DEBUG] HTMLHint found ${errors.length} errors`);
 
     const diagnostics: Diagnostic[] = [];

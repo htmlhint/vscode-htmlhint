@@ -8,7 +8,7 @@ All notable changes to the "vscode-htmlhint" extension will be documented in thi
 - Add "Disable rule for this line" Quick Fix for every rule, which inserts an `<!-- htmlhint-disable-next-line rule-id -->` comment
 - Fix `empty-tag-not-self-closed` autofix, which never appeared because it tried to add self-closing syntax instead of removing it
 - Fix `spec-char-escape` autofix escaping the `<` of a nearby tag instead of the reported character
-- Fix `alt-require`, `attr-lowercase`, `attr-no-unnecessary-whitespace`, `attr-value-double-quotes`, `attr-whitespace` and `tagname-lowercase` autofixes changing a neighbouring attribute or tag instead of the reported one
+- Fix `alt-require`, `attr-lowercase`, `attr-no-unnecessary-whitespace`, `attr-value-double-quotes`, `attr-whitespace` and `tagname-lowercase` autofixes changing a neighboring attribute or tag instead of the reported one
 - Fix `tag-no-obsolete` autofix pairing the wrong tags when `<acronym>` elements are nested, and converting a nearby `<acronym>` when another obsolete tag such as `<frame>` was reported
 - Fix `button-type-require` autofix missing for tags that span several lines, and breaking the tag when an attribute value contains `>`
 - Fix `form-method-require` autofix not appearing when the form has an attribute such as `data-method`
@@ -17,6 +17,8 @@ All notable changes to the "vscode-htmlhint" extension will be documented in thi
 - Fix autofixes that insert new lines using LF line endings in CRLF documents
 - Fix `htmlhint.ignoreGitignore` ignoring the root `.gitignore` for files in a folder that has its own `.gitignore`; as in Git, a file in an ignored folder stays ignored
 - Fix configuration errors being shown again on every keystroke
+- Fix rules enabled by an inline `<!-- htmlhint ... -->` comment in one file being applied to every other file until VS Code was restarted
+- Fix a `.htmlhintrc` file with invalid JSON being silently ignored; an error now names the file and the problem
 
 ### v1.17.0 (2026-09-23)
 
