@@ -20,6 +20,7 @@
     "tsparser",
     "vite",
     "VSIX",
+    "xlink",
     "ZIZMOR"
   ],
   "flagWords": [
