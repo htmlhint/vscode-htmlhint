@@ -2,6 +2,15 @@
 
 All notable changes to the "vscode-htmlhint" extension will be documented in this file.
 
+### Unreleased
+
+- Fix languages added with `htmlhint.documentSelector` not being linted until an HTML file was opened; changing the setting now offers to reload the window
+- Fix `.htmlhintrc` files opening as plain text, so the schema never validated them; `.htmlhintrc.json` is now validated too
+- Fix "Disable rule for this line" inserting the comment inside a tag that spans several lines, which broke the tag and didn't disable the rule
+- Fix `form-method-require` autofix missing when an attribute value contains `<` or `>`, and changing an unquoted value that ends in `/`
+- Fix diagnostics highlighting the wrong text: tags spanning several lines are highlighted from their start, and `spec-char-escape` highlights only the reported character
+- Fix "Create a .htmlhintrc config" always using the first folder of a multi-root workspace
+
 ### v1.18.0 (2026-12-20)
 
 - Add autofix for the `attr-unsafe-chars`, `attr-value-single-quotes` and `frame-title-require` rules

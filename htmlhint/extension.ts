@@ -89,7 +89,7 @@ export function activate(context: vscode.ExtensionContext) {
     },
   };
 
-  // Create the language client and start it
+  // Create the language client; it is started once a document it lints is open
   client = new LanguageClient(
     "HTMLHint",
     "HTMLHint",
@@ -115,6 +115,10 @@ export function activate(context: vscode.ExtensionContext) {
           outputChannel.appendLine(
             `[DEBUG] Context diagnostics: ${JSON.stringify(context.diagnostics)}`,
           );
+
+          if (!client.isRunning()) {
+            return [];
+          }
 
           // Only handle HTMLHint diagnostics; others (e.g. from other extensions)
           // lack the expected code shape and would break the conversion below
@@ -232,9 +236,39 @@ export function activate(context: vscode.ExtensionContext) {
 
   context.subscriptions.push(codeActionProvider);
 
-  // Start the client
-  client.start();
   context.subscriptions.push(client);
+
+  // The extension also activates on startup so that languages added with
+  // htmlhint.documentSelector are linted, but the server is only started once
+  // a document it lints is open
+  const isLinted = (document: vscode.TextDocument) =>
+    document.uri.scheme === "file" && languages.includes(document.languageId);
+  if (vscode.workspace.textDocuments.some(isLinted)) {
+    client.start();
+  } else {
+    const openListener = vscode.workspace.onDidOpenTextDocument((document) => {
+      if (isLinted(document)) {
+        openListener.dispose();
+        client.start();
+      }
+    });
+    context.subscriptions.push(openListener);
+  }
+
+  // The document selector can't be changed while the client runs
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration(async (event) => {
+      if (event.affectsConfiguration("htmlhint.documentSelector")) {
+        const reload = await vscode.window.showInformationMessage(
+          "Reload the window to apply the new htmlhint.documentSelector setting.",
+          "Reload Window",
+        );
+        if (reload === "Reload Window") {
+          vscode.commands.executeCommand("workbench.action.reloadWindow");
+        }
+      }
+    }),
+  );
 }
 
 export async function deactivate(): Promise<void> {
