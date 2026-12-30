@@ -100,18 +100,38 @@ const htmlhintrcOptions: Record<string, HtmlHintConfig | null | undefined> = {};
  */
 function makeDiagnostic(
   problem: htmlhint.Error,
-  _document: TextDocument,
+  document: TextDocument,
 ): Diagnostic {
-  const col = problem.col - 1;
-  const endCol = problem.col + (problem.raw?.length || 0) - 1;
+  const reported = document.offsetAt({
+    line: problem.line - 1,
+    character: problem.col - 1,
+  });
+  const raw = problem.raw || "";
+  let start = reported;
+  let end = reported + raw.length;
 
-  const range = {
-    start: { line: problem.line - 1, character: col },
-    end: { line: problem.line - 1, character: endCol },
-  };
+  if (problem.rule.id === "spec-char-escape") {
+    // The raw text is the whole text node; the position is the reported character
+    end = reported + 1;
+  } else if (raw.length > 0) {
+    // HTMLHint doesn't always report the start of the raw text: tag rules report
+    // after the tag name, and tags spanning several lines are reported on a later
+    // line. Highlight the raw text itself when it contains the reported position,
+    // without the whitespace that separates an attribute from the previous one.
+    const rawStart = document.getText().lastIndexOf(raw, reported);
+    if (rawStart !== -1 && rawStart + raw.length > reported) {
+      const trimmed = raw.trim();
+      const leading = trimmed ? raw.indexOf(trimmed) : 0;
+      start = rawStart + leading;
+      end = start + (trimmed ? trimmed.length : raw.length);
+    }
+  }
 
   return {
-    range,
+    range: {
+      start: document.positionAt(start),
+      end: document.positionAt(end),
+    },
     message: problem.message,
     severity: DiagnosticSeverity.Warning,
     source: "htmlhint",
@@ -903,6 +923,34 @@ function createLinkRelCanonicalRequireFix(
 }
 
 /**
+ * Blank out quoted attribute values so their contents can't be mistaken for
+ * attributes or for the end of the tag. The length of the text is kept.
+ */
+function maskQuotedValues(raw: string): string {
+  return raw.replace(/"[^"]*"|'[^']*'/g, (value) =>
+    value.replace(/[^"']/g, "_"),
+  );
+}
+
+/**
+ * The offset in a start tag's raw text at which to insert a new attribute: before
+ * the closing > or />, keeping any whitespace before it. A slash directly after an
+ * unquoted value is part of the value (src=a/>), so in that case the attribute is
+ * inserted before the > only. Returns -1 when the tag has no closing >.
+ */
+function findAttributeInsertOffset(raw: string): number {
+  const masked = maskQuotedValues(raw);
+  const closeMatch = masked.match(/\s*\/?>$/);
+  if (!closeMatch) {
+    return -1;
+  }
+  const slashInValue =
+    closeMatch[0] === "/>" &&
+    /=\s*[^\s"'>]+$/.test(masked.slice(0, closeMatch.index));
+  return slashInValue ? raw.length - 1 : closeMatch.index!;
+}
+
+/**
  * Create auto-fix action for alt-require rule
  */
 function createAltRequireFix(
@@ -921,28 +969,16 @@ function createAltRequireFix(
     return null;
   }
 
-  // Blank out quoted values so their contents can't be mistaken for attributes
-  const masked = raw.replace(/"[^"]*"|'[^']*'/g, (value) =>
-    value.replace(/[^"']/g, "_"),
-  );
-
   // The rule also reports an empty alt on area[href] and input[type=image];
   // don't add a second alt attribute there
-  if (/\salt(\s*=|[\s/>])/i.test(masked)) {
+  if (/\salt(\s*=|[\s/>])/i.test(maskQuotedValues(raw))) {
     return null;
   }
 
-  // Insert before the closing > or />, keeping any whitespace before it.
-  // A slash directly after an unquoted value is part of the value (src=a/>),
-  // so in that case insert before the > only.
-  const closeMatch = masked.match(/\s*\/?>$/);
-  if (!closeMatch) {
+  const insertOffset = findAttributeInsertOffset(raw);
+  if (insertOffset === -1) {
     return null;
   }
-  const slashInValue =
-    closeMatch[0] === "/>" &&
-    /=\s*[^\s"'>]+$/.test(masked.slice(0, closeMatch.index));
-  const insertOffset = slashInValue ? raw.length - 1 : closeMatch.index!;
   const insertPosition = document.positionAt(offset + insertOffset);
 
   return makeFix(document, "Add alt attribute", [
@@ -972,26 +1008,15 @@ function createButtonTypeRequireFix(
     return null;
   }
 
-  // Blank out quoted values so their contents can't be mistaken for attributes
-  const masked = raw.replace(/"[^"]*"|'[^']*'/g, (value) =>
-    value.replace(/[^"']/g, "_"),
-  );
-
   // The rule also reports an invalid type; don't add a second type attribute
-  if (/\stype(\s*=|[\s/>])/i.test(masked)) {
+  if (/\stype(\s*=|[\s/>])/i.test(maskQuotedValues(raw))) {
     return null;
   }
 
-  // Insert before the closing > or />, keeping any whitespace before it.
-  // A slash directly after an unquoted value is part of the value.
-  const closeMatch = masked.match(/\s*\/?>$/);
-  if (!closeMatch) {
+  const insertOffset = findAttributeInsertOffset(raw);
+  if (insertOffset === -1) {
     return null;
   }
-  const slashInValue =
-    closeMatch[0] === "/>" &&
-    /=\s*[^\s"'>]+$/.test(masked.slice(0, closeMatch.index));
-  const insertOffset = slashInValue ? raw.length - 1 : closeMatch.index!;
   const insertPosition = document.positionAt(offset + insertOffset);
   return makeFix(document, 'Add type="button" attribute', [
     {
@@ -1647,75 +1672,40 @@ function createFormMethodRequireFix(
   document: TextDocument,
   diagnostic: Diagnostic,
 ): CodeAction | null {
-  trace(
-    `[DEBUG] createFormMethodRequireFix called with diagnostic: ${JSON.stringify(diagnostic)}`,
-  );
-
-  const text = document.getText();
-  const diagnosticOffset = document.offsetAt(diagnostic.range.start);
-
-  // Use robust tag boundary detection to find the form tag
-  const tagBoundaries = findTagBoundaries(text, diagnosticOffset);
-  if (!tagBoundaries) {
-    trace(`[DEBUG] createFormMethodRequireFix: Could not find tag boundaries`);
+  // The raw text is the whole start tag, which may span several lines
+  const offset = findDiagnosticRawOffset(document, diagnostic);
+  if (offset === -1) {
+    trace(`[DEBUG] createFormMethodRequireFix: Tag not found`);
     return null;
   }
 
-  const { tagStart, tagEnd } = tagBoundaries;
-  const tagContent = text.substring(tagStart, tagEnd + 1);
-  trace(`[DEBUG] createFormMethodRequireFix: Found tag: ${tagContent}`);
-
-  // Verify this is a form tag
-  const formTagMatch = tagContent.match(/^<\s*form\b/i);
-  if (!formTagMatch) {
+  const raw: string = diagnostic.data.raw;
+  if (!/^<form(?=[\s/>])/i.test(raw)) {
     trace(`[DEBUG] createFormMethodRequireFix: Not a form tag`);
     return null;
   }
 
-  // Check if method attribute already exists. Quoted values are blanked out and
-  // the name must follow whitespace, so data-method="..." doesn't count.
-  const methodAttrMatch = tagContent
-    .replace(/"[^"]*"|'[^']*'/g, '""')
-    .match(/\smethod(\s*=|[\s/>])/i);
-  if (methodAttrMatch) {
+  // The rule also reports an invalid method; don't add a second method attribute.
+  // Quoted values are blanked out and the name must follow whitespace, so
+  // data-method="..." doesn't count.
+  if (/\smethod(\s*=|[\s/>])/i.test(maskQuotedValues(raw))) {
     trace(
       `[DEBUG] createFormMethodRequireFix: Method attribute already exists`,
     );
     return null;
   }
 
-  // Find the best position to insert the method attribute
-  // We'll add it after the opening form tag name but before the closing >
-  const formMatch = tagContent.match(/^(<\s*form)(\s+[^>]*?)?(\/?\s*>)$/i);
-  if (!formMatch) {
+  const insertOffset = findAttributeInsertOffset(raw);
+  if (insertOffset === -1) {
     trace(
       `[DEBUG] createFormMethodRequireFix: Could not parse form tag structure`,
     );
     return null;
   }
 
-  const beforeAttrs = formMatch[1]; // "<form"
-  const existingAttrs = formMatch[2] || ""; // existing attributes
-
-  // Calculate insertion position
-  const newText = ' method=""';
-  let insertPosition: number;
-
-  if (existingAttrs.trim()) {
-    // There are existing attributes, add method after them
-    insertPosition = tagStart + beforeAttrs.length + existingAttrs.length;
-  } else {
-    // No existing attributes, add method right after "form"
-    insertPosition = tagStart + beforeAttrs.length;
-  }
-
-  trace(
-    `[DEBUG] createFormMethodRequireFix: Will insert "${newText}" at position ${insertPosition}`,
-  );
-
-  const position = document.positionAt(insertPosition);
+  const position = document.positionAt(offset + insertOffset);
   return makeFix(document, 'Add method="" attribute to form', [
-    { range: { start: position, end: position }, newText },
+    { range: { start: position, end: position }, newText: ' method=""' },
   ]);
 }
 
@@ -2039,6 +2029,27 @@ async function createAutoFixes(
 }
 
 /**
+ * The 0-based line that HTMLHint matches comment directives such as
+ * htmlhint-disable-next-line against. For a tag or attribute this is the line the
+ * tag starts on, even when the problem is shown on a later line of the tag.
+ */
+function getDirectiveLine(
+  document: TextDocument,
+  diagnostic: Diagnostic,
+): number {
+  if (diagnostic.data?.ruleId !== "spec-char-escape") {
+    const tag = findTagBoundaries(
+      document.getText(),
+      document.offsetAt(diagnostic.range.start),
+    );
+    if (tag) {
+      return document.positionAt(tag.tagStart).line;
+    }
+  }
+  return diagnostic.range.start.line;
+}
+
+/**
  * Suppress a rule for the diagnostic's line by adding an
  * <!-- htmlhint-disable-next-line rule-id --> comment above it. If the line above
  * already has such a comment, the rule is appended to it.
@@ -2052,7 +2063,7 @@ function createDisableNextLineAction(
     return null;
   }
 
-  const lineIndex = diagnostic.range.start.line;
+  const lineIndex = getDirectiveLine(document, diagnostic);
   const text = document.getText();
   const lines = text.split(/\r?\n/);
   const lineText = lines[lineIndex];
@@ -2488,7 +2499,7 @@ connection.onRequest(
         );
 
         // Offer one disable action per rule and line, listed after all autofixes
-        const disableKey = `${enhancedDiagnostic.range.start.line}:${enhancedDiagnostic.data?.ruleId}`;
+        const disableKey = `${getDirectiveLine(document, enhancedDiagnostic)}:${enhancedDiagnostic.data?.ruleId}`;
         if (!disabledRuleLines.has(disableKey)) {
           disabledRuleLines.add(disableKey);
           const disableAction = createDisableNextLineAction(

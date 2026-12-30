@@ -24,13 +24,20 @@ export async function createHtmlHintConfig() {
       return;
     }
 
-    const firstWorkspaceFolder = workspaceFolders[0];
-    if (!firstWorkspaceFolder) {
-      vscode.window.showErrorMessage("Invalid workspace folder");
+    // In a multi-root workspace, use the folder of the active file, or ask
+    const activeUri = vscode.window.activeTextEditor?.document.uri;
+    const workspaceFolder =
+      workspaceFolders.length === 1
+        ? workspaceFolders[0]
+        : ((activeUri && vscode.workspace.getWorkspaceFolder(activeUri)) ??
+          (await vscode.window.showWorkspaceFolderPick({
+            placeHolder: "Select the folder to create the .htmlhintrc in",
+          })));
+    if (!workspaceFolder) {
       return;
     }
 
-    const workspaceRoot = firstWorkspaceFolder.uri.fsPath;
+    const workspaceRoot = workspaceFolder.uri.fsPath;
     const configPath = path.join(workspaceRoot, ".htmlhintrc");
 
     try {

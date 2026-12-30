@@ -30,7 +30,8 @@
   },
   "activationEvents": [
     "onLanguage:html",
-    "onLanguage:htm"
+    "onLanguage:htm",
+    "onStartupFinished"
   ],
   "main": "./out/extension",
   "contributes": {
@@ -74,10 +75,20 @@
         }
       }
     },
+    "languages": [
+      {
+        "id": "jsonc",
+        "filenames": [
+          ".htmlhintrc",
+          ".htmlhintrc.json"
+        ]
+      }
+    ],
     "jsonValidation": [
       {
         "fileMatch": [
-          "/.htmlhintrc"
+          "/.htmlhintrc",
+          "/.htmlhintrc.json"
         ],
         "url": "https://json.schemastore.org/htmlhint.json"
       }
